@@ -1,0 +1,120 @@
+from __future__ import annotations
+
+import argparse
+import json
+import random
+import sys
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import torch
+import yaml
+from torch import nn
+from torch.utils.data import DataLoader
+from tqdm import tqdm
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from molopt.data import PairDataset, build_vocab, collate_pairs, split_by_source
+from molopt.model import GRUSeq2Seq
+from molopt.reporting import plot_training
+
+
+def set_seed(seed: int) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+def resolve_device(value: str) -> torch.device:
+    if value == "auto":
+        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    return torch.device(value)
+
+
+def run_epoch(model, loader, optimizer, loss_fn, device, grad_clip: float | None = None) -> tuple[float, float]:
+    training = optimizer is not None
+    model.train(training)
+    loss_sum = 0.0
+    correct = 0
+    token_count = 0
+    for batch in tqdm(loader, leave=False, desc="train" if training else "validation"):
+        source = batch["source"].to(device)
+        target = batch["target"].to(device)
+        with torch.set_grad_enabled(training):
+            logits = model(source, target[:, :-1])
+            labels = target[:, 1:]
+            loss = loss_fn(logits.reshape(-1, logits.size(-1)), labels.reshape(-1))
+            if training:
+                optimizer.zero_grad(set_to_none=True)
+                loss.backward()
+                nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+                optimizer.step()
+        mask = labels.ne(model.pad_id)
+        correct += logits.argmax(dim=-1).eq(labels).masked_select(mask).sum().item()
+        token_count += mask.sum().item()
+        loss_sum += loss.item() * mask.sum().item()
+    return loss_sum / max(1, token_count), correct / max(1, token_count)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Train the compact conditional GRU Seq2Seq model.")
+    parser.add_argument("--config", default="configs/laptop_gru.yaml")
+    args = parser.parse_args()
+    config = yaml.safe_load(Path(args.config).read_text(encoding="utf-8"))
+    set_seed(int(config["seed"]))
+    device = resolve_device(str(config["device"]))
+    run_dir = Path(config["run_dir"])
+    run_dir.mkdir(parents=True, exist_ok=True)
+    frame = pd.read_csv(config["data_path"])
+    required = {"source_smiles", "target_smiles", "source_selfies", "target_selfies", "source_qed", "target_qed"}
+    missing = required.difference(frame.columns)
+    if missing:
+        raise ValueError(f"Pair CSV is missing columns: {sorted(missing)}")
+    splits = split_by_source(frame, int(config["seed"]))
+    if min(map(len, splits.values())) == 0:
+        raise ValueError("At least one split is empty. Create more source molecules before training.")
+    vocab = build_vocab(splits["train"])
+    vocab.save(run_dir / "vocab.json")
+    (run_dir / "config.yaml").write_text(yaml.safe_dump(config, sort_keys=True), encoding="utf-8")
+    (run_dir / "split_sizes.json").write_text(json.dumps({key: len(value) for key, value in splits.items()}, indent=2), encoding="utf-8")
+    loaders = {
+        name: DataLoader(
+            PairDataset(split, vocab), batch_size=int(config["batch_size"]), shuffle=name == "train",
+            num_workers=int(config["num_workers"]), pin_memory=device.type == "cuda",
+            collate_fn=lambda examples: collate_pairs(examples, vocab.pad_id),
+        )
+        for name, split in splits.items()
+    }
+    model = GRUSeq2Seq(
+        vocab_size=len(vocab.itos), pad_id=vocab.pad_id, embedding_dim=int(config["embedding_dim"]),
+        hidden_size=int(config["hidden_size"]), num_layers=int(config["num_layers"]), dropout=float(config["dropout"]),
+    ).to(device)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=float(config["learning_rate"]), weight_decay=float(config["weight_decay"]))
+    loss_fn = nn.CrossEntropyLoss(ignore_index=vocab.pad_id, reduction="mean")
+    history = []
+    best_loss, stale_epochs = float("inf"), 0
+    for epoch in range(1, int(config["epochs"]) + 1):
+        train_loss, train_accuracy = run_epoch(model, loaders["train"], optimizer, loss_fn, device, float(config["grad_clip"]))
+        val_loss, val_accuracy = run_epoch(model, loaders["val"], None, loss_fn, device)
+        history.append({"epoch": epoch, "train_loss": train_loss, "val_loss": val_loss, "train_accuracy": train_accuracy, "val_accuracy": val_accuracy})
+        print(f"Epoch {epoch:02d} | train loss {train_loss:.4f}, acc {train_accuracy:.3f} | val loss {val_loss:.4f}, acc {val_accuracy:.3f}")
+        if val_loss < best_loss - 1e-4:
+            best_loss, stale_epochs = val_loss, 0
+            torch.save({"model_state": model.state_dict(), "config": config, "vocab_size": len(vocab.itos)}, run_dir / "best.pt")
+        else:
+            stale_epochs += 1
+            if stale_epochs >= int(config["early_stopping_patience"]):
+                print("Early stopping: validation loss did not improve.")
+                break
+    history_frame = pd.DataFrame(history)
+    history_frame.to_csv(run_dir / "history.csv", index=False)
+    plot_training(history_frame, run_dir / "training_curves.png")
+    print(f"Best validation loss: {best_loss:.4f}; checkpoint: {run_dir / 'best.pt'}")
+
+
+if __name__ == "__main__":
+    main()

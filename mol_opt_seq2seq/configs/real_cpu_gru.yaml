@@ -1,0 +1,17 @@
+seed: 42
+run_dir: runs/gru_qed
+data_path: data/processed/pairs.csv
+epochs: 15
+batch_size: 64
+num_workers: 0
+learning_rate: 0.001
+weight_decay: 0.00001
+grad_clip: 1.0
+early_stopping_patience: 4
+embedding_dim: 128
+hidden_size: 256
+num_layers: 1
+dropout: 0.20
+teacher_forcing: 0.90
+max_decode_len: 96
+device: cpu

@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mol-opt-seq2seq"
+version = "0.1.0"
+description = "Lightweight conditional SELFIES Seq2Seq baseline for QED optimization"
+requires-python = ">=3.10"
+dependencies = [
+  "numpy>=1.24",
+  "pandas>=2.0",
+  "PyYAML>=6.0",
+  "selfies>=2.1",
+  "matplotlib>=3.7",
+  "tqdm>=4.66",
+  "rdkit>=2023.9",
+  "torch>=2.1",
+]
+
+[tool.setuptools.packages.find]
+include = ["molopt*"]
+
