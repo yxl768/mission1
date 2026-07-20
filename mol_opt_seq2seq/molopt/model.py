@@ -62,11 +62,14 @@ class GRUSeq2Seq(nn.Module):
         eos_id: int,
         max_len: int = 96,
         beam_size: int = 5,
+        similarity_bonus: float = 0.05,
     ) -> list[int]:
         if source.shape[0] != 1:
             raise ValueError("beam_decode accepts one source molecule at a time")
         device = source.device
         encoder_outputs, initial_hidden, source_mask = self.encode(source)
+        source_tokens = source[0].tolist()
+        source_unique = set(source_tokens) - {self.pad_id}
         beams: list[tuple[list[int], float, torch.Tensor, bool]] = [([bos_id], 0.0, initial_hidden, False)]
         for _ in range(max_len):
             candidates: list[tuple[list[int], float, torch.Tensor, bool]] = []
@@ -80,6 +83,8 @@ class GRUSeq2Seq(nn.Module):
                 values, indices = torch.topk(log_probs, beam_size)
                 for value, index in zip(values.tolist(), indices.tolist()):
                     new_tokens = tokens + [index]
+                    if similarity_bonus > 0 and index in source_unique:
+                        value += similarity_bonus
                     candidates.append((new_tokens, score + value, next_hidden, index == eos_id))
             def normalized_score(item: tuple[list[int], float, torch.Tensor, bool]) -> float:
                 length = max(1, len(item[0]) - 1)
@@ -88,4 +93,114 @@ class GRUSeq2Seq(nn.Module):
             if all(item[3] for item in beams):
                 break
         completed = [item for item in beams if item[3]] or beams
+        return max(completed, key=lambda item: item[1] / math.pow(max(1, len(item[0]) - 1), 0.7))[0]
+
+
+class PositionalEncoding(nn.Module):
+    def __init__(self, d_model: int, dropout: float = 0.1, max_len: int = 5000) -> None:
+        super().__init__()
+        self.dropout = nn.Dropout(p=dropout)
+        position = torch.arange(max_len).unsqueeze(1)
+        div_term = torch.exp(torch.arange(0, d_model, 2) * (-math.log(10000.0) / d_model))
+        pe = torch.zeros(max_len, 1, d_model)
+        pe[:, 0, 0::2] = torch.sin(position * div_term)
+        pe[:, 0, 1::2] = torch.cos(position * div_term)
+        self.register_buffer("pe", pe)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = x + self.pe[: x.size(1)].transpose(0, 1)
+        return self.dropout(x)
+
+
+class TransformerSeq2Seq(nn.Module):
+    def __init__(
+        self,
+        vocab_size: int,
+        pad_id: int,
+        embedding_dim: int = 128,
+        hidden_size: int = 256,
+        num_layers: int = 2,
+        dropout: float = 0.2,
+        num_heads: int = 4,
+        ffn_dim: int = 512,
+    ) -> None:
+        super().__init__()
+        self.pad_id = pad_id
+        self.embedding_dim = embedding_dim
+        self.hidden_size = hidden_size
+        self.embedding = nn.Embedding(vocab_size, embedding_dim, padding_idx=pad_id)
+        self.pos_encoder = PositionalEncoding(embedding_dim, dropout)
+        self.pos_decoder = PositionalEncoding(embedding_dim, dropout)
+        encoder_layer = nn.TransformerEncoderLayer(
+            d_model=embedding_dim, nhead=num_heads, dim_feedforward=ffn_dim,
+            dropout=dropout, batch_first=True, activation="gelu",
+        )
+        self.encoder = nn.TransformerEncoder(encoder_layer, num_layers=num_layers)
+        decoder_layer = nn.TransformerDecoderLayer(
+            d_model=embedding_dim, nhead=num_heads, dim_feedforward=ffn_dim,
+            dropout=dropout, batch_first=True, activation="gelu",
+        )
+        self.decoder = nn.TransformerDecoder(decoder_layer, num_layers=num_layers)
+        self.output = nn.Linear(embedding_dim, vocab_size)
+        self.dropout = nn.Dropout(dropout)
+
+    def encode(self, source: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        source_mask = source.eq(self.pad_id)
+        embedded = self.dropout(self.embedding(source))
+        encoded = self.encoder(self.pos_encoder(embedded), src_key_padding_mask=source_mask)
+        return encoded, source_mask
+
+    def decode_step(self, decoder_input: torch.Tensor, encoder_outputs: torch.Tensor, source_mask: torch.Tensor) -> torch.Tensor:
+        tgt_mask = nn.Transformer.generate_square_subsequent_mask(decoder_input.size(1)).to(decoder_input.device)
+        embedded = self.dropout(self.embedding(decoder_input))
+        decoded = self.decoder(
+            self.pos_decoder(embedded), encoder_outputs,
+            tgt_mask=tgt_mask, memory_key_padding_mask=source_mask,
+        )
+        return self.output(decoded)
+
+    def forward(self, source: torch.Tensor, decoder_input: torch.Tensor) -> torch.Tensor:
+        encoder_outputs, source_mask = self.encode(source)
+        logits = self.decode_step(decoder_input, encoder_outputs, source_mask)
+        return logits
+
+    @torch.inference_mode()
+    def beam_decode(
+        self,
+        source: torch.Tensor,
+        bos_id: int,
+        eos_id: int,
+        max_len: int = 96,
+        beam_size: int = 5,
+        similarity_bonus: float = 0.05,
+    ) -> list[int]:
+        if source.shape[0] != 1:
+            raise ValueError("beam_decode accepts one source molecule at a time")
+        device = source.device
+        encoder_outputs, source_mask = self.encode(source)
+        source_tokens = source[0].tolist()
+        source_unique = set(source_tokens) - {self.pad_id}
+        beams: list[tuple[list[int], float, bool]] = [([bos_id], 0.0, False)]
+        for _ in range(max_len):
+            candidates: list[tuple[list[int], float, bool]] = []
+            for tokens, score, finished in beams:
+                if finished:
+                    candidates.append((tokens, score, True))
+                    continue
+                input_tensor = torch.tensor([tokens], device=device)
+                logits = self.decode_step(input_tensor, encoder_outputs, source_mask)
+                log_probs = torch.log_softmax(logits[:, -1], dim=-1)[0]
+                values, indices = torch.topk(log_probs, beam_size)
+                for value, index in zip(values.tolist(), indices.tolist()):
+                    new_tokens = tokens + [index]
+                    if similarity_bonus > 0 and index in source_unique:
+                        value += similarity_bonus
+                    candidates.append((new_tokens, score + value, index == eos_id))
+            def normalized_score(item: tuple[list[int], float, bool]) -> float:
+                length = max(1, len(item[0]) - 1)
+                return item[1] / math.pow(length, 0.7)
+            beams = sorted(candidates, key=normalized_score, reverse=True)[:beam_size]
+            if all(item[2] for item in beams):
+                break
+        completed = [item for item in beams if item[2]] or beams
         return max(completed, key=lambda item: item[1] / math.pow(max(1, len(item[0]) - 1), 0.7))[0]

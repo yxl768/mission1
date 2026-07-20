@@ -17,7 +17,7 @@ from tqdm import tqdm
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from molopt.data import PairDataset, build_vocab, collate_pairs, split_by_source
-from molopt.model import GRUSeq2Seq
+from molopt.model import GRUSeq2Seq, TransformerSeq2Seq
 from molopt.reporting import plot_training
 
 
@@ -35,7 +35,22 @@ def resolve_device(value: str) -> torch.device:
     return torch.device(value)
 
 
-def run_epoch(model, loader, optimizer, loss_fn, device, grad_clip: float | None = None) -> tuple[float, float]:
+def compute_token_overlap_loss(source: torch.Tensor, logits: torch.Tensor, pad_id: int) -> torch.Tensor:
+    pred_tokens = logits.argmax(dim=-1)
+    source_mask = source.ne(pad_id)
+    pred_mask = pred_tokens.ne(pad_id)
+    overlap_mask = source_mask.unsqueeze(1) & pred_mask.unsqueeze(2)
+    source_expanded = source.unsqueeze(1).expand(-1, pred_tokens.size(1), -1)
+    pred_expanded = pred_tokens.unsqueeze(2).expand(-1, -1, source.size(1))
+    overlap = (source_expanded == pred_expanded) & overlap_mask
+    overlap_count = overlap.sum(dim=2).float()
+    source_len = source_mask.sum(dim=1, keepdim=True).float()
+    pred_len = pred_mask.sum(dim=1, keepdim=True).float()
+    jaccard = overlap_count / (source_len + pred_len - overlap_count + 1e-6)
+    return (1.0 - jaccard.mean())
+
+
+def run_epoch(model, loader, optimizer, loss_fn, device, grad_clip: float | None = None, similarity_weight: float = 0.0) -> tuple[float, float]:
     training = optimizer is not None
     model.train(training)
     loss_sum = 0.0
@@ -47,7 +62,12 @@ def run_epoch(model, loader, optimizer, loss_fn, device, grad_clip: float | None
         with torch.set_grad_enabled(training):
             logits = model(source, target[:, :-1])
             labels = target[:, 1:]
-            loss = loss_fn(logits.reshape(-1, logits.size(-1)), labels.reshape(-1))
+            ce_loss = loss_fn(logits.reshape(-1, logits.size(-1)), labels.reshape(-1))
+            if similarity_weight > 0:
+                sim_loss = compute_token_overlap_loss(source, logits, model.pad_id)
+                loss = ce_loss + similarity_weight * sim_loss
+            else:
+                loss = ce_loss
             if training:
                 optimizer.zero_grad(set_to_none=True)
                 loss.backward()
@@ -56,7 +76,7 @@ def run_epoch(model, loader, optimizer, loss_fn, device, grad_clip: float | None
         mask = labels.ne(model.pad_id)
         correct += logits.argmax(dim=-1).eq(labels).masked_select(mask).sum().item()
         token_count += mask.sum().item()
-        loss_sum += loss.item() * mask.sum().item()
+        loss_sum += ce_loss.item() * mask.sum().item()
     return loss_sum / max(1, token_count), correct / max(1, token_count)
 
 
@@ -89,16 +109,25 @@ def main() -> None:
         )
         for name, split in splits.items()
     }
-    model = GRUSeq2Seq(
-        vocab_size=len(vocab.itos), pad_id=vocab.pad_id, embedding_dim=int(config["embedding_dim"]),
-        hidden_size=int(config["hidden_size"]), num_layers=int(config["num_layers"]), dropout=float(config["dropout"]),
-    ).to(device)
+    model_type = config.get("model_type", "gru")
+    if model_type == "transformer":
+        model = TransformerSeq2Seq(
+            vocab_size=len(vocab.itos), pad_id=vocab.pad_id, embedding_dim=int(config["embedding_dim"]),
+            hidden_size=int(config["hidden_size"]), num_layers=int(config["num_layers"]), dropout=float(config["dropout"]),
+            num_heads=int(config["num_heads"]), ffn_dim=int(config["ffn_dim"]),
+        ).to(device)
+    else:
+        model = GRUSeq2Seq(
+            vocab_size=len(vocab.itos), pad_id=vocab.pad_id, embedding_dim=int(config["embedding_dim"]),
+            hidden_size=int(config["hidden_size"]), num_layers=int(config["num_layers"]), dropout=float(config["dropout"]),
+        ).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=float(config["learning_rate"]), weight_decay=float(config["weight_decay"]))
     loss_fn = nn.CrossEntropyLoss(ignore_index=vocab.pad_id, reduction="mean")
+    similarity_weight = float(config.get("similarity_weight", 0.0))
     history = []
     best_loss, stale_epochs = float("inf"), 0
     for epoch in range(1, int(config["epochs"]) + 1):
-        train_loss, train_accuracy = run_epoch(model, loaders["train"], optimizer, loss_fn, device, float(config["grad_clip"]))
+        train_loss, train_accuracy = run_epoch(model, loaders["train"], optimizer, loss_fn, device, float(config["grad_clip"]), similarity_weight)
         val_loss, val_accuracy = run_epoch(model, loaders["val"], None, loss_fn, device)
         history.append({"epoch": epoch, "train_loss": train_loss, "val_loss": val_loss, "train_accuracy": train_accuracy, "val_accuracy": val_accuracy})
         print(f"Epoch {epoch:02d} | train loss {train_loss:.4f}, acc {train_accuracy:.3f} | val loss {val_loss:.4f}, acc {val_accuracy:.3f}")

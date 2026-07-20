@@ -1,0 +1,6 @@
+{batch_size: 32, data_path: data/processed/pairs.csv, device: auto, dropout: 0.2,
+  early_stopping_patience: 10, embedding_dim: 128, epochs: 80, ffn_dim: 512, grad_clip: 1.0,
+  hidden_size: 256, learning_rate: 0.0005, max_decode_len: 96, model_type: transformer,
+  mtl_heads: true, num_heads: 4, num_layers: 2, num_workers: 0, qed_loss_weight: 3.0,
+  run_dir: runs/transformer_mtl, scheduler_patience: 3, seed: 42, sim_loss_weight: 1.0,
+  similarity_weight: 0.0, weight_decay: 0.01}

@@ -26,6 +26,7 @@ def main() -> None:
     parser.add_argument("--split", choices=["train", "val", "test"], default="test")
     parser.add_argument("--beam-size", type=int, default=5)
     parser.add_argument("--limit", type=int, default=0, help="Optional limit for quick CPU evaluation")
+    parser.add_argument("--similarity-bonus", type=float, default=0.05, help="Bonus for tokens present in source during beam search")
     args = parser.parse_args()
     checkpoint_path = Path(args.checkpoint)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -36,7 +37,7 @@ def main() -> None:
         split = split.head(args.limit)
     rows = []
     for row in split.itertuples(index=False):
-        generated_selfies = decode_selfies(model, vocab, row.source_selfies, row.target_qed, device, args.beam_size, int(config["max_decode_len"]))
+        generated_selfies = decode_selfies(model, vocab, row.source_selfies, row.target_qed, device, args.beam_size, int(config["max_decode_len"]), args.similarity_bonus)
         try:
             generated_smiles = canonical_smiles(sf.decoder(generated_selfies))
         except (sf.DecoderError, ValueError):
