@@ -7,6 +7,7 @@ import pandas as pd
 
 
 def plot_training(history: pd.DataFrame, output: str | Path) -> None:
+    # 绘制训练曲线：左图损失，右图准确率
     figure, axes = plt.subplots(1, 2, figsize=(10, 3.5))
     axes[0].plot(history.epoch, history.train_loss, label="train")
     axes[0].plot(history.epoch, history.val_loss, label="validation")
@@ -22,6 +23,7 @@ def plot_training(history: pd.DataFrame, output: str | Path) -> None:
 
 
 def plot_evaluation(predictions: pd.DataFrame, output: str | Path) -> None:
+    # 绘制评估结果：左图 QED 增益分布，右图相似度 vs QED 增益
     figure, axes = plt.subplots(1, 2, figsize=(10, 3.5))
     valid = predictions[predictions.valid]
     axes[0].hist(valid.qed_delta, bins=30, color="#247ba0")
